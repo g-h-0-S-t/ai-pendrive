@@ -49,7 +49,7 @@ jobs:
       matrix:
         include:
           - { os: windows-latest, name: windows-x64, ext: .exe }
-          - { os: macos-latest, name: macos-arm64, ext: "" }
+          - { os: macos-15-intel, name: macos-x64, ext: "" }
           - { os: ubuntu-latest, name: linux-x64, ext: "" }
     runs-on: ${{ matrix.os }}
     steps:
@@ -83,7 +83,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir dist
-          for name in windows-x64 macos-arm64 linux-x64; do
+          for name in windows-x64 macos-x64 linux-x64; do
             if [ ! -d "bin/$name" ]; then
               echo "::warning::$name did not build, so it is not in this release"
               continue

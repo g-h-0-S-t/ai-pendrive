@@ -286,7 +286,7 @@ All figures are estimates from file sizes and your hardware. A model design newe
 
 ## Releases
 
-`.github/workflows/release.yml` publishes a release by itself. To make one, change `version` under `[workspace.package]` in `Cargo.toml`, commit and push to `main`. It tests and builds on all three systems, then creates the tag `vX.Y.Z` and attaches one zip per system that built (Windows x64, macOS Apple Silicon, Linux x64) with checksums. Pushes that keep the same version release nothing. If one system fails, the others are still released. To add the missing one after a temporary failure, use **Re-run failed jobs** on that run; if the fix needs a code change, raise the version. If every build fails, no tag is created.
+`.github/workflows/release.yml` publishes a release by itself. To make one, change `version` under `[workspace.package]` in `Cargo.toml`, commit and push to `main`. It tests and builds on all three systems, then creates the tag `vX.Y.Z` and attaches one zip per system that built (Windows x64, macOS Intel, which Apple Silicon Macs run through Rosetta, Linux x64) with checksums. Pushes that keep the same version release nothing. If one system fails, the others are still released. To add the missing one after a temporary failure, use **Re-run failed jobs** on that run; if the fix needs a code change, raise the version. If every build fails, no tag is created.
 
 The binaries are not code-signed, so Windows SmartScreen and macOS Gatekeeper will warn on first launch.
 
