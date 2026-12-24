@@ -5,6 +5,9 @@ use aipendrive_core::hardware::{Gpu, Hardware, Vendor};
 use aipendrive_core::hf::{detail_from, next_link, repo_id};
 use aipendrive_core::launch::check_safety;
 use aipendrive_core::library::split_part;
+use aipendrive_core::roles::{role_of_name, Role};
+use aipendrive_core::diagnose::diagnose;
+use aipendrive_core::templates;
 use aipendrive_core::status::metric;
 use aipendrive_core::util::{safe_join, GIB};
 use std::path::Path;
@@ -161,12 +164,9 @@ fn huge_model_will_not_run() {
 
 #[test]
 fn non_gguf_and_projectors_are_flagged() {
-    for f in ["model.safetensors", "mmproj-F16.gguf"] {
-        assert_eq!(
-            run(f, 1.0, &machine(8, 16), &Settings::default()).verdict,
-            Verdict::WontRun
-        );
-    }
+    let verdict = |f| run(f, 1.0, &machine(8, 16), &Settings::default()).verdict;
+    assert_eq!(verdict("model.safetensors"), Verdict::WontRun);
+    assert_eq!(verdict("mmproj-F16.gguf"), Verdict::NotAModel);
 }
 
 #[test]
@@ -215,7 +215,7 @@ fn groups_split_files_and_reads_quantization() {
     assert!(split.files[0].name.contains("00001"));
     assert!(d.variants.iter().any(|x| x.quant == "IQ3_XS"));
     assert!(d.variants.iter().any(|x| x.quant == "Q8_0" && x.parts_missing));
-    assert!(d.variants.last().unwrap().projector);
+    assert_eq!(d.variants.last().unwrap().role, Role::Projector);
     assert_eq!(split_part("a-00001-of-00003.gguf"), Some(("a", 1, 3)));
 }
 
@@ -230,4 +230,63 @@ fn parses_pagination_metrics_and_config() {
     let text = toml::to_string_pretty(&Config::default()).unwrap();
     let back: Config = toml::from_str(&text).unwrap();
     assert_eq!(back.profiles["no_gpu"].settings.ctx, 32_768);
+}
+
+/// File names from the repository that exposed the bug.
+#[test]
+fn helper_files_are_never_rated_as_models() {
+    for (name, role) in [
+        ("Qwen4-35B-A3B-Q4_K_M.gguf", Role::Model),
+        ("Qwen3.5-9B-The-Defiant-MAX-MTP-Q4_K_M.gguf", Role::Model),
+        ("mtp-Qwen4-35B-A3B-Q8_0.gguf", Role::Draft),
+        ("dflash2/Qwen4-35B-A3B-Dflash2-Q8_0.gguf", Role::Draft),
+        ("mmproj-Qwen4-35B-A3B-BF16.gguf", Role::Projector),
+        ("engram/x-Q5_1.gguf", Role::Other),
+        ("Q4_K_M/m-Q4_K_M-00001-of-00002.gguf", Role::Model),
+    ] {
+        assert_eq!(role_of_name(name), role, "{name}");
+    }
+    let r = run("dflash2/m-Dflash2-Q8_0.gguf", 0.4, &machine(4, 16), &Settings::default());
+    assert_eq!(r.verdict, Verdict::NotAModel);
+    assert!(r.speed.is_none());
+}
+
+#[test]
+fn every_verdict_explains_itself() {
+    for (size, hw) in [(4.0, machine(12, 32)), (6.0, machine(4, 16)), (80.0, machine(4, 16))] {
+        let r = run("m-Q4_K_M.gguf", size, &hw, &Settings::default());
+        assert!(!r.headline.is_empty());
+    }
+    // Partial offload with "999 layers" is handled for the user.
+    let r = run("m-Q4_K_M.gguf", 6.0, &machine(4, 16), &Settings::default());
+    assert!(r.suggested.is_none() && r.auto_gpu_layers.is_some(), "{}", r.headline);
+    assert!(r.ready_settings(&Settings::default()).gpu_layers < 28);
+    let r = run("m-Q4_K_M.gguf", 4.5, &machine(8, 16), &builtin_profiles()["8gb"].settings);
+    assert!(r.changes.iter().any(|c| c.setting == "Context"));
+}
+
+#[test]
+fn templates_give_settings_that_work() {
+    let g = llama();
+    let model = Model { file_name: "m-Q4_K_M.gguf", size: 3 * GIB, gguf: Some(&g) };
+    for hw in [machine(0, 8), machine(4, 16), machine(24, 64)] {
+        for o in templates::evaluate(&model, &hw, &Settings::default(), &Workload::default()) {
+            if let Some(s) = o.settings {
+                let again = analyze(&model, &hw, &s, &Workload::default());
+                assert!(
+                    !matches!(again.verdict, Verdict::NeedsChanges | Verdict::WontRun),
+                    "{} {}",
+                    o.template.id,
+                    again.headline
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn explains_the_reported_log() {
+    let log = "E llama_model_load: error loading model: done_getting_tensors: wrong number of tensors; expected 81, got 58\nfailed to load model";
+    assert!(diagnose(log).unwrap().cause.contains("helper file"));
+    assert!(diagnose("server is listening").is_none());
 }

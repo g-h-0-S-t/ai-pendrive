@@ -3,14 +3,17 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use aipendrive_core::analyze::{analyze, Check, Level, Model, Report, Verdict, Workload};
+use aipendrive_core::analyze::{analyze, capacity, recommend, Check, Level, Model, Report, Verdict, Workload};
 use aipendrive_core::config::{self, Config, Settings};
+use aipendrive_core::diagnose::diagnose;
 use aipendrive_core::gguf::{self, GgufInfo};
 use aipendrive_core::hardware::{gpu_bandwidth, nvidia_live, Gpu, Hardware, Sampler, Vendor};
 use aipendrive_core::hf::{Client, ModelDetail, ModelSummary, SORTS};
 use aipendrive_core::launch;
 use aipendrive_core::library::{self, LocalModel};
+use aipendrive_core::roles::{role_of, Role};
 use aipendrive_core::status::{self, ChatStats, ServerStatus};
+use aipendrive_core::templates::{self, Outcome};
 use aipendrive_core::util::{human_bytes, human_secs, safe_join, tps_range, GIB};
 use eframe::egui::{self, Color32, RichText};
 use std::path::PathBuf;
@@ -73,6 +76,8 @@ struct App {
     reply_tokens: u64,
     server: Option<Child>,
     server_alive: Arc<AtomicBool>,
+    /// The last start ended by itself, so the log is worth explaining.
+    server_failed: bool,
     // chat
     chat: Vec<(String, String)>,
     input: String,
@@ -99,6 +104,7 @@ fn verdict_color(v: Verdict) -> Color32 {
         Verdict::Excellent | Verdict::Good => Level::Ok,
         Verdict::Usable => Level::Info,
         Verdict::Slow | Verdict::NeedsChanges | Verdict::Unknown => Level::Warn,
+        Verdict::NotAModel => Level::Info,
         Verdict::WontRun => Level::Fail,
     })
 }
@@ -118,6 +124,19 @@ fn show_checks(ui: &mut egui::Ui, checks: &[Check]) {
     }
 }
 
+const PROMPTS: &[(&str, &str)] = &[
+    ("Say hello", "Introduce yourself in two sentences."),
+    ("Explain simply", "Explain how a vaccine works to a 12-year-old."),
+    ("Write code", "Write a Python function that checks whether a string is a palindrome, with three tests."),
+    ("Debug code", "Find the bug and fix it:\n\ndef average(xs):\n    return sum(xs) / len(xs) - 1"),
+    ("Summarize", "Summarize the following in five bullet points:\n\n"),
+    ("Translate", "Translate into Bengali and Hindi: 'The meeting is moved to Friday morning.'"),
+    ("Draft an email", "Write a short, polite email asking for a two-day extension on an assignment."),
+    ("Reasoning test", "A bat and a ball cost 110 rupees. The bat costs 100 rupees more than the ball. What does the ball cost? Show your steps."),
+    ("Quiz me", "Ask me five questions about data structures, one at a time."),
+    ("Speed test", "Count from 1 to 200, separated by commas."),
+];
+
 /// Returns true when the user asks to apply the suggested settings.
 fn show_report(ui: &mut egui::Ui, r: &Report) -> bool {
     ui.label(
@@ -126,7 +145,22 @@ fn show_report(ui: &mut egui::Ui, r: &Report) -> bool {
             .strong()
             .color(verdict_color(r.verdict)),
     );
+    ui.add(egui::Label::new(RichText::new(&r.headline).strong()).wrap());
+    let mut apply = false;
+    if !r.changes.is_empty() {
+        ui.add_space(4.0);
+        egui::Grid::new("changes").num_columns(3).striped(true).show(ui, |ui| {
+            for c in &r.changes {
+                ui.label(c.setting);
+                ui.label(RichText::new(format!("{} -> {}", c.from, c.to)).strong());
+                ui.label(RichText::new(c.why).weak());
+                ui.end_row();
+            }
+        });
+        apply = ui.button("Apply these changes").clicked();
+    }
     if let Some(s) = &r.speed {
+        ui.add_space(4.0);
         egui::Grid::new("speed").num_columns(2).show(ui, |ui| {
             let mut row = |k: &str, v: String| {
                 ui.label(k);
@@ -134,7 +168,7 @@ fn show_report(ui: &mut egui::Ui, r: &Report) -> bool {
                 ui.end_row();
             };
             row(
-                "Writing speed",
+                "Writing speed (estimate)",
                 format!("{} tokens/s", tps_range(s.generate_tps.low, s.generate_tps.high)),
             );
             row(
@@ -156,9 +190,58 @@ fn show_report(ui: &mut egui::Ui, r: &Report) -> bool {
             row("Load from SSD", format!("about {}", human_secs(s.load_secs)));
         });
     }
-    ui.add_space(4.0);
-    show_checks(ui, &r.checks);
-    r.suggested.is_some() && ui.button("Use the suggested settings").clicked()
+    if !r.checks.is_empty() {
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new("All the details")
+            .default_open(matches!(r.verdict, Verdict::WontRun | Verdict::Unknown))
+            .show(ui, |ui| show_checks(ui, &r.checks));
+    }
+    apply
+}
+
+/// Every template with its result for this model. Returns the chosen one.
+fn show_templates(ui: &mut egui::Ui, outcomes: &[Outcome]) -> Option<(&'static str, Settings)> {
+    let mut chosen = None;
+    ui.label(RichText::new("Templates to try").size(16.0).strong());
+    if !outcomes.is_empty() && outcomes.iter().all(|o| o.settings.is_none()) {
+        ui.label("None of the templates can make this model fit. Choose a smaller model or file.");
+        return None;
+    }
+    for o in outcomes {
+        ui.horizontal_wrapped(|ui| {
+            match &o.settings {
+                Some(s) => {
+                    if ui.button("Use").clicked() {
+                        chosen = Some((o.template.name, s.clone()));
+                    }
+                }
+                None => {
+                    ui.add_enabled(false, egui::Button::new("Use"));
+                }
+            }
+            ui.label(RichText::new(o.template.name).strong());
+            let speed = o
+                .report
+                .speed
+                .as_ref()
+                .map(|s| format!(", {} tok/s", tps_range(s.generate_tps.low, s.generate_tps.high)))
+                .unwrap_or_default();
+            let (text, color) = match (&o.settings, o.report.verdict) {
+                (None, _) => ("does not fit".to_string(), level_color(Level::Fail)),
+                (Some(s), Verdict::NeedsChanges) => (
+                    format!("fits after adjusting: context {}{speed}", s.ctx),
+                    level_color(Level::Warn),
+                ),
+                (Some(s), v) => (
+                    format!("context {}{speed}", s.ctx),
+                    verdict_color(v),
+                ),
+            };
+            ui.label(RichText::new(text).color(color));
+            ui.label(RichText::new(o.template.about).small().weak());
+        });
+    }
+    chosen
 }
 
 impl App {
@@ -200,6 +283,7 @@ impl App {
             reply_tokens: 400,
             server: None,
             server_alive: Arc::default(),
+            server_failed: false,
             chat: vec![],
             input: String::new(),
             temperature: 0.7,
@@ -292,10 +376,41 @@ impl App {
         self.model = None;
     }
 
+    /// Path inside the models folder, so that folder names count too.
+    fn local_name(&self, m: &LocalModel) -> String {
+        m.path
+            .strip_prefix(self.cfg.models_path(&self.root))
+            .unwrap_or_else(|_| std::path::Path::new(m.path.file_name().unwrap_or_default()))
+            .to_string_lossy()
+            .replace('\\', "/")
+    }
+
+    fn local_role(&self, i: usize) -> Role {
+        self.library
+            .get(i)
+            .map_or(Role::Other, |(m, h)| role_of(&self.local_name(m), h.as_ref()))
+    }
+
+    fn local_outcomes(&self, i: usize) -> Vec<Outcome> {
+        let (Some((m, header)), Some(hw)) = (self.library.get(i), self.machine()) else {
+            return vec![];
+        };
+        if self.local_role(i) != Role::Model || m.parts_found != m.parts_total {
+            return vec![];
+        }
+        let name = self.local_name(m);
+        let model = Model {
+            file_name: &name,
+            size: m.size,
+            gguf: header.as_ref(),
+        };
+        templates::evaluate(&model, &hw, &self.settings, &self.workload())
+    }
+
     fn local_report(&self, i: usize, s: &Settings) -> Option<Report> {
         let (m, header) = self.library.get(i)?;
         let hw = self.machine()?;
-        let name = m.path.file_name()?.to_string_lossy();
+        let name = self.local_name(m);
         let mut r = analyze(
             &Model {
                 file_name: &name,
@@ -338,14 +453,14 @@ impl App {
         self.detail_request += 1;
         self.loading_detail = true;
         self.detail = None;
-        self.variant = 0;
+        self.variant = usize::MAX;
         let (client, n) = (self.client.clone(), self.detail_request);
         self.background(ctx, move |send| {
             let r = client.model(&id).map(|d| {
                 let header = d
                     .variants
                     .iter()
-                    .find(|v| !v.projector)
+                    .find(|v| v.role == Role::Model)
                     .and_then(|v| client.remote_gguf(&d.summary.id, &v.files[0].name).ok());
                 (Box::new(d), header)
             });
@@ -409,17 +524,29 @@ impl App {
     }
 
     fn start_server(&mut self, ctx: &egui::Context) {
-        let Some((m, _)) = self.model.and_then(|i| self.library.get(i)) else {
+        let Some(i) = self.model.filter(|&i| i < self.library.len()) else {
             self.notice = "Choose a model first.".into();
             return;
         };
+        let role = self.local_role(i);
+        if role != Role::Model {
+            self.notice = format!("That is a {} file. {}", role.label(), role.explain());
+            return;
+        }
+        // "999 layers" means as many as fit; fill in the real number.
+        let mut run = self.settings.clone();
+        if let Some(n) = self.local_report(i, &run).and_then(|r| r.auto_gpu_layers) {
+            run.gpu_layers = n;
+        }
+        let (m, _) = &self.library[i];
         let Some(runtime) = self.cfg.find_runtime(&self.root) else {
             self.notice = "No runtime found. Open Setup to install one.".into();
             return;
         };
-        match launch::spawn(&runtime, &m.path, &self.settings, Some(&self.root.join("server.log"))) {
+        match launch::spawn(&runtime, &m.path, &run, Some(&self.root.join("server.log"))) {
             Ok(c) => {
                 self.server = Some(c);
+                self.server_failed = false;
                 self.stats = None;
                 let alive = Arc::new(AtomicBool::new(true));
                 self.server_alive = alive.clone();
@@ -579,6 +706,42 @@ impl App {
                 row("Free disk", human_bytes(d));
             }
         });
+        if let Some(m) = self.machine() {
+            let (on_gpu, total) = capacity(&m);
+            ui.separator();
+            ui.heading("What this computer can run");
+            if on_gpu > 0 {
+                ui.label(format!(
+                    "Fast (all on the graphics card): model files up to about {}.",
+                    human_bytes(on_gpu)
+                ));
+            }
+            ui.label(format!(
+                "Possible at all (slower, shared with the CPU): files up to about {}.",
+                human_bytes(total)
+            ));
+            egui::Grid::new("classes").num_columns(3).striped(true).show(ui, |ui| {
+                for billions in [1u64, 2, 4, 8, 14, 32, 70] {
+                    // A Q4 file is roughly 0.6 GB per billion parameters.
+                    let size = billions * 600_000_000;
+                    let (text, level) = if size <= on_gpu {
+                        ("fast", Level::Ok)
+                    } else if size <= total && on_gpu > 0 {
+                        ("works, slower", Level::Warn)
+                    } else if size <= total {
+                        ("works on the CPU", Level::Warn)
+                    } else {
+                        ("will not run", Level::Fail)
+                    };
+                    ui.label(format!("{billions}B model (Q4)"));
+                    ui.label(human_bytes(size));
+                    ui.label(RichText::new(text).color(level_color(level)));
+                    ui.end_row();
+                }
+            });
+            ui.label(RichText::new("A rough guide. Each model's own page gives the exact answer.").weak());
+            ui.separator();
+        }
         if ui.button("Detect again").clicked() {
             self.hw = None;
             self.detect(ui.ctx());
@@ -711,7 +874,7 @@ impl App {
                 return;
             }
             ui.separator();
-            let report = |i: usize| {
+            let analyze_one = |i: usize, s: &Settings| {
                 let v = &d.variants[i];
                 let mut r = analyze(
                     &Model {
@@ -720,29 +883,62 @@ impl App {
                         gguf: header.as_ref(),
                     },
                     &hw,
-                    &self.settings,
+                    s,
                     &load,
                 );
                 if v.parts_missing {
                     r.verdict = Verdict::WontRun;
+                    r.headline = "The repository is missing parts of this split model.".into();
                 }
                 r
             };
-            egui::Grid::new("variants").num_columns(4).striped(true).show(ui, |ui| {
-                for (i, v) in d.variants.iter().enumerate() {
-                    let r = report(i);
-                    ui.radio_value(&mut variant, i, &v.quant)
-                        .on_hover_text(&v.files[0].name);
-                    ui.label(human_bytes(v.size));
-                    ui.label(RichText::new(r.verdict.label()).color(verdict_color(r.verdict)));
-                    ui.label(
-                        r.speed
-                            .map(|s| format!("{} tok/s", tps_range(s.generate_tps.low, s.generate_tps.high)))
-                            .unwrap_or_default(),
-                    );
-                    ui.end_row();
-                }
-            });
+            let reports: Vec<Report> = (0..d.variants.len()).map(|i| analyze_one(i, &self.settings)).collect();
+            let summary: Vec<(u64, Verdict)> = d.variants.iter().zip(&reports).map(|(v, r)| (v.size, r.verdict)).collect();
+            let best = recommend(&summary);
+            if variant >= d.variants.len() {
+                variant = best.unwrap_or(0);
+            }
+            match best {
+                Some(b) => ui.colored_label(
+                    verdict_color(reports[b].verdict),
+                    format!("Recommended for this computer: {}", d.variants[b].label),
+                ),
+                None => ui.colored_label(
+                    level_color(Level::Fail),
+                    "No chat model in this repository runs on this computer. Try a model with fewer parameters.",
+                ),
+            };
+            let mut table = |ui: &mut egui::Ui, id: &str, helpers: bool| {
+                egui::Grid::new(id).num_columns(4).striped(true).show(ui, |ui| {
+                    for (i, v) in d.variants.iter().enumerate() {
+                        if (v.role != Role::Model) != helpers {
+                            continue;
+                        }
+                        ui.radio_value(&mut variant, i, &v.label);
+                        ui.label(human_bytes(v.size));
+                        if helpers {
+                            ui.label(RichText::new(v.role.label()).color(level_color(Level::Info)));
+                        } else {
+                            let r = &reports[i];
+                            ui.label(RichText::new(r.verdict.label()).color(verdict_color(r.verdict)));
+                            ui.label(
+                                r.speed
+                                    .as_ref()
+                                    .map(|s| format!("{} tok/s", tps_range(s.generate_tps.low, s.generate_tps.high)))
+                                    .unwrap_or_default(),
+                            );
+                        }
+                        ui.end_row();
+                    }
+                });
+            };
+            ui.label(RichText::new("Chat models").strong());
+            egui::ScrollArea::horizontal().id_salt("models").show(ui, |ui| table(ui, "variants", false));
+            if d.variants.iter().any(|v| v.role != Role::Model) {
+                egui::CollapsingHeader::new("Helper files (not chat models)").show(ui, |ui| {
+                    egui::ScrollArea::horizontal().id_salt("helpers").show(ui, |ui| table(ui, "helpers", true));
+                });
+            }
             ui.separator();
             let i = variant.min(d.variants.len() - 1);
             let v = &d.variants[i];
@@ -755,14 +951,27 @@ impl App {
             } else if self.download.is_none() && ui.button(format!("Download {}", human_bytes(v.size))).clicked() {
                 download = true;
             }
-            let r = report(i);
-            if show_report(ui, &r) {
+            let r = &reports[i];
+            if show_report(ui, r) {
                 apply = r.suggested.clone();
+            }
+            if v.role == Role::Model && !v.parts_missing {
+                ui.separator();
+                let model = Model {
+                    file_name: &v.files[0].name,
+                    size: v.size,
+                    gguf: header.as_ref(),
+                };
+                if let Some((_, s)) = show_templates(ui, &templates::evaluate(&model, &hw, &self.settings, &load)) {
+                    apply = Some(s);
+                }
             }
         });
         self.variant = variant;
         if let Some(s) = apply {
             self.settings = s;
+            self.profile.clear();
+            self.notice = "Settings applied. They are used on the Run & play tab.".into();
         }
         if download {
             self.start_download(ui.ctx());
@@ -788,12 +997,15 @@ impl App {
             }
             for (i, (m, _)) in self.library.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    if ui.button("Use").clicked() {
+                    let role = self.local_role(i);
+                    if ui.add_enabled(role == Role::Model, egui::Button::new("Use")).clicked() {
                         use_model = Some(i);
                     }
                     ui.label(human_bytes(m.size));
                     if let Some(r) = self.local_report(i, &self.settings) {
-                        ui.label(RichText::new(r.verdict.label()).color(verdict_color(r.verdict)));
+                        let text = if role == Role::Model { r.verdict.label() } else { role.label() };
+                        ui.label(RichText::new(text).color(verdict_color(r.verdict)))
+                            .on_hover_text(r.headline);
                     }
                     ui.label(m.path.file_name().unwrap_or_default().to_string_lossy());
                 });
@@ -818,9 +1030,21 @@ impl App {
             .width(240.0)
             .show_ui(ui, |ui| {
                 for (i, (m, _)) in self.library.iter().enumerate() {
+                    if self.local_role(i) != Role::Model {
+                        continue;
+                    }
                     ui.selectable_value(&mut self.model, Some(i), model_name(m));
                 }
             });
+        if let Some(i) = self.model {
+            egui::CollapsingHeader::new("Templates").default_open(true).show(ui, |ui| {
+                if let Some((name, settings)) = show_templates(ui, &self.local_outcomes(i)) {
+                    self.notice = format!("Template '{name}' applied. Stop and start the server to use it.");
+                    self.profile.clear();
+                    self.settings = settings;
+                }
+            });
+        }
         let shown = if self.profile.is_empty() {
             "custom"
         } else {
@@ -913,9 +1137,9 @@ impl App {
     fn run_tab(&mut self, ui: &mut egui::Ui) {
         egui::Panel::left("settings_side").default_size(380.0).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                let mut apply = None;
                 self.settings_panel(ui);
                 ui.separator();
-                let mut apply = None;
                 if let Some(r) = self.model.and_then(|i| self.local_report(i, &self.settings)) {
                     if show_report(ui, &r) {
                         apply = r.suggested;
@@ -944,6 +1168,12 @@ impl App {
                     ui.label(format!("running at {}", launch::base_url(&self.settings)));
                 }
             });
+            if self.server_failed {
+                if let Some(d) = diagnose(&tail(&self.root.join("server.log"), 16 * 1024)) {
+                    ui.colored_label(level_color(Level::Fail), format!("Why it stopped: {}", d.cause));
+                    ui.label(format!("What to do: {}", d.fix));
+                }
+            }
             ui.collapsing("Server log", |ui| {
                 if ui.button("Refresh").clicked() {
                     ui.ctx().request_repaint();
@@ -967,13 +1197,23 @@ impl App {
                     ui.label(format!("measured: {t:.1} tok/s"));
                 }
             });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Try:");
+                for (name, text) in PROMPTS {
+                    if ui.small_button(*name).clicked() {
+                        self.input = (*text).into();
+                    }
+                }
+            });
             ui.horizontal(|ui| {
                 let edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.input)
+                    egui::TextEdit::multiline(&mut self.input)
+                        .desired_rows(1)
+                        .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter))
                         .hint_text("Say something")
                         .desired_width(ui.available_width() - 70.0),
                 );
-                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let enter = edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
                 match &self.chatting {
                     Some(stop) => {
                         if ui.button("Stop").clicked() {
@@ -1125,7 +1365,9 @@ impl eframe::App for App {
         if let Some(code) = self.server.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
             self.server = None;
             self.server_alive.store(false, Ordering::Relaxed);
-            self.notice = format!("The server stopped ({code}). See the server log on the Run tab.");
+            self.server_failed = true;
+            let why = diagnose(&tail(&self.root.join("server.log"), 16 * 1024)).map_or("See the server log.", |d| d.cause);
+            self.notice = format!("The server stopped ({code}). {why}");
         }
         if self.server.is_some() {
             ui.ctx().request_repaint_after(Duration::from_secs(2));

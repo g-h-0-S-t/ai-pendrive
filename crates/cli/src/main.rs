@@ -1,10 +1,12 @@
-use aipendrive_core::analyze::{analyze, Level, Model, Report, Workload};
+use aipendrive_core::analyze::{analyze, capacity, recommend, Level, Model, Report, Verdict, Workload};
 use aipendrive_core::config::{Config, Settings};
 use aipendrive_core::gguf::{self, GgufInfo};
 use aipendrive_core::hardware::{self, Hardware};
 use aipendrive_core::hf::{Client, ModelDetail};
+use aipendrive_core::roles::Role;
+use aipendrive_core::templates::{self, TEMPLATES};
 use aipendrive_core::util::{human_bytes, human_secs, safe_join, tps_range, GIB};
-use aipendrive_core::{config, launch, library, status};
+use aipendrive_core::{config, diagnose, launch, library, status};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use std::io::Write;
@@ -42,6 +44,9 @@ struct Tuning {
     /// Start from a profile's settings (4gb, 6gb, 8gb, no_gpu, or your own)
     #[arg(long)]
     profile: Option<String>,
+    /// Apply a ready-made template (see `aipendrive templates`)
+    #[arg(long)]
+    template: Option<String>,
     #[arg(long)]
     ctx: Option<u64>,
     #[arg(long, allow_hyphen_values = true)]
@@ -76,6 +81,27 @@ struct Tuning {
 }
 
 impl Tuning {
+    fn parse_defaults() -> Tuning {
+        Tuning {
+            profile: None,
+            template: None,
+            ctx: None,
+            predict: None,
+            threads: None,
+            gpu_layers: None,
+            batch: None,
+            ubatch: None,
+            cache_k: None,
+            cache_v: None,
+            flash_attn: None,
+            host: None,
+            port: None,
+            tools: None,
+            mmap: false,
+            extra: vec![],
+        }
+    }
+
     fn settings(&self, cfg: &Config, hw: Option<&Hardware>) -> Result<Settings> {
         let mut s = match &self.profile {
             Some(p) => cfg
@@ -92,6 +118,10 @@ impl Tuning {
                 s
             }
         };
+        if let Some(id) = &self.template {
+            let t = templates::find(id).with_context(|| format!("unknown template {id:?} (see `aipendrive templates`)"))?;
+            s = t.apply(&s);
+        }
         macro_rules! set {
             ($($f:ident => $t:ident),*) => { $( if let Some(v) = &self.$f { s.$t = v.clone(); } )* };
         }
@@ -164,6 +194,8 @@ enum Cmd {
     List,
     /// Show launch profiles
     Profiles,
+    /// List ready-made templates, or show how each does with a local model
+    Templates { model: Option<PathBuf> },
     /// Start the server and open the web UI
     Run {
         /// Model file (default: the profile's model)
@@ -203,6 +235,11 @@ enum Cmd {
     },
     /// Download the official llamafile runtime into server/
     Runtime,
+    /// Explain why the server failed, from its log
+    Explain {
+        #[arg(default_value = "server.log")]
+        log: PathBuf,
+    },
 }
 
 fn apply(mut hw: Hardware, w: &WhatIf) -> Hardware {
@@ -234,7 +271,11 @@ fn apply(mut hw: Hardware, w: &WhatIf) -> Hardware {
 }
 
 fn print_report(r: &Report) {
-    println!("\n  VERDICT: {}\n", r.verdict.label());
+    println!("\n  VERDICT: {}", r.verdict.label());
+    println!("  {}\n", r.headline);
+    for c in &r.changes {
+        println!("  CHANGE  {}: {} -> {}  ({})", c.setting, c.from, c.to, c.why);
+    }
     for c in &r.checks {
         let tag = match c.level {
             Level::Ok => " OK ",
@@ -265,6 +306,12 @@ fn show_hw(hw: &Hardware) {
         human_bytes(hw.ram_available)
     );
     println!("RAM speed : about {:.0} GB/s measured", hw.ram_bandwidth_gbs);
+    let (on_gpu, total) = capacity(hw);
+    println!(
+        "Can run   : files up to about {} fully on the GPU, {} at all",
+        human_bytes(on_gpu),
+        human_bytes(total)
+    );
     if hw.gpus.is_empty() {
         println!("GPU       : none detected");
     }
@@ -318,7 +365,7 @@ fn variant_report(
 
 /// All quantizations share one architecture, so one header is enough.
 fn header_for(client: &Client, detail: &ModelDetail) -> Option<GgufInfo> {
-    let v = detail.variants.iter().find(|v| !v.projector)?;
+    let v = detail.variants.iter().find(|v| v.role == Role::Model)?;
     match client.remote_gguf(&detail.summary.id, &v.files[0].name) {
         Ok(h) => Some(h),
         Err(e) => {
@@ -439,6 +486,7 @@ fn real_main() -> Result<()> {
                 "\n{:<10} {:>10}  {:<32} {:>13}  FILE",
                 "QUANT", "SIZE", "ON THIS MACHINE", "TOKENS/S"
             );
+            let mut summary = vec![];
             for (i, v) in detail.variants.iter().enumerate() {
                 let r = variant_report(&detail, i, header.as_ref(), &hw, &s, &workload(&cfg, 500, 400));
                 let tps = r
@@ -446,16 +494,26 @@ fn real_main() -> Result<()> {
                     .as_ref()
                     .map(|s| tps_range(s.generate_tps.low, s.generate_tps.high))
                     .unwrap_or_else(|| "-".into());
+                summary.push((v.size, r.verdict));
+                let verdict = if v.role == Role::Model {
+                    r.verdict.label().to_string()
+                } else {
+                    format!("helper: {}", v.role.label())
+                };
                 println!(
                     "{:<10} {:>10}  {:<32} {:>13}  {}",
                     v.quant,
                     human_bytes(v.size),
-                    r.verdict.label(),
+                    verdict,
                     tps,
                     v.files[0].name
                 );
             }
-            println!("\nWhy: aipendrive check {} <FILE>", detail.summary.id);
+            match recommend(&summary) {
+                Some(i) => println!("\nRecommended here: {}", detail.variants[i].files[0].name),
+                None => println!("\nNo chat model here runs on this computer. Try one with fewer parameters."),
+            }
+            println!("Why: aipendrive check {} <FILE>", detail.summary.id);
         }
         Cmd::Check {
             model,
@@ -574,6 +632,36 @@ fn real_main() -> Result<()> {
                 println!("{:>10}  {}{missing}", human_bytes(m.size), m.path.display());
             }
         }
+        Cmd::Templates { model } => match model {
+            None => {
+                for t in TEMPLATES {
+                    println!("{:<12} {:<18} {}", t.id, t.name, t.about);
+                }
+                println!("\nUse one with: aipendrive run <model> --template <id>");
+            }
+            Some(path) => {
+                let hw = detect();
+                let s = Tuning::parse_defaults().settings(&cfg, Some(&hw))?;
+                let m = library::describe(&path).context("cannot read model")?;
+                let header = gguf::read_file(&m.path).ok();
+                let name = m.path.file_name().unwrap_or_default().to_string_lossy();
+                let model = Model {
+                    file_name: &name,
+                    size: m.size,
+                    gguf: header.as_ref(),
+                };
+                for o in templates::evaluate(&model, &hw, &s, &workload(&cfg, 500, 400)) {
+                    let result = match &o.settings {
+                        Some(s) if o.report.suggested.is_some() => {
+                            format!("fits after adjusting (context {})", s.ctx)
+                        }
+                        Some(s) => format!("{} (context {})", o.report.verdict.label(), s.ctx),
+                        None => o.report.verdict.label().to_string(),
+                    };
+                    println!("{:<12} {result}", o.template.id);
+                }
+            }
+        },
         Cmd::Profiles => {
             for (name, p) in &cfg.profiles {
                 let s = &p.settings;
@@ -599,7 +687,7 @@ fn real_main() -> Result<()> {
                 bail!("give a model file or --profile (4gb, 6gb, 8gb, no_gpu)");
             }
             let hw = detect();
-            let s = tuning.settings(&cfg, Some(&hw))?;
+            let mut s = tuning.settings(&cfg, Some(&hw))?;
             let model = match model {
                 Some(m) => m,
                 None => library::locate(
@@ -637,7 +725,10 @@ fn real_main() -> Result<()> {
                     &workload(&cfg, 500, 400),
                 );
                 print_report(&report);
-                if report.verdict == aipendrive_core::analyze::Verdict::WontRun && !force {
+                if let Some(n) = report.auto_gpu_layers {
+                    s.gpu_layers = n;
+                }
+                if matches!(report.verdict, Verdict::WontRun | Verdict::NotAModel) && !force {
                     bail!("not starting; use --force to try anyway");
                 }
             }
@@ -712,6 +803,13 @@ fn real_main() -> Result<()> {
                 config::CONFIG_FILE
             );
         }
+        Cmd::Explain { log } => {
+            let bytes = std::fs::read(&log).with_context(|| format!("cannot read {}", log.display()))?;
+            match diagnose::diagnose(&String::from_utf8_lossy(&bytes)) {
+                Some(d) => println!("Why: {}\nWhat to do: {}", d.cause, d.fix),
+                None => println!("No known failure found in this log."),
+            }
+        }
         Cmd::Runtime => {
             println!("Downloading {}", launch::runtime_url());
             let p = launch::install_runtime(&root, &mut progress_printer())?;
@@ -729,7 +827,7 @@ fn find_variant(d: &ModelDetail, wanted: &str) -> Result<usize> {
         .or_else(|| {
             d.variants
                 .iter()
-                .position(|v| !v.projector && v.quant.eq_ignore_ascii_case(wanted))
+                .position(|v| v.role == Role::Model && v.quant.eq_ignore_ascii_case(wanted))
         })
         .with_context(|| format!("no GGUF file or quantization {wanted:?} in {}", d.summary.id))
 }

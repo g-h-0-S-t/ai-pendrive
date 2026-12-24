@@ -267,6 +267,23 @@ server/       the runtime (not in Git)
 
 `cargo test` runs the checks. `.github/workflows/build.yml` builds and tests on Windows, macOS and Linux.
 
+## Verdicts, templates and failures
+
+**Chat models and helper files.** Files with `mtp`, `dflash`, `mmproj`, `draft` or `lora` in their place in a repository are helpers. They are listed separately, never rated, and cannot be started.
+
+**Verdicts.** Every chat model gets a verdict with one or two sentences saying what decides it. "WILL FAIL AS SET - ONE-CLICK FIX" lists each setting to change, the old and new value, and why. "WILL NOT RUN" gives the memory needed, the memory available and the file size to look for. With GPU layers at 999, the app works out how many layers fit and uses that number.
+
+**Templates.** Ten ready-made settings (safe first run, quick chat, balanced, writing, coding, long documents, huge context, faster prompts, low memory, CPU only), each checked against your model and computer.
+
+```
+aipendrive templates
+aipendrive templates models/some-model.gguf
+aipendrive run models/some-model.gguf --template coding
+aipendrive explain server.log
+```
+
+All figures are estimates from file sizes and your hardware. A model design newer than your runtime can still fail to load; the app says when it is unsure.
+
 ## Releases
 
 `.github/workflows/release.yml` publishes a release by itself. To make one, change `version` under `[workspace.package]` in `Cargo.toml`, commit and push to `main`. It tests and builds on all three systems, then creates the tag `vX.Y.Z` and attaches one zip per system that built (Windows x64, macOS Apple Silicon, Linux x64) with checksums. Pushes that keep the same version release nothing. If one system fails, the others are still released. To add the missing one after a temporary failure, use **Re-run failed jobs** on that run; if the fix needs a code change, raise the version. If every build fails, no tag is created.

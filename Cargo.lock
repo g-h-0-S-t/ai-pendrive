@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "aipendrive"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aipendrive-core",
  "anyhow",
@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "aipendrive-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "open",
@@ -58,7 +58,7 @@ dependencies = [
 
 [[package]]
 name = "aipendrive-gui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aipendrive-core",
  "anyhow",

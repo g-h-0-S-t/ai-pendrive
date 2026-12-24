@@ -7,6 +7,7 @@
 use crate::config::Settings;
 use crate::gguf::GgufInfo;
 use crate::hardware::{Hardware, Vendor};
+use crate::roles::{role_of, Role};
 use crate::util::{human_bytes, human_secs, tps_range, GIB, MIB};
 
 /// Prompt tokens the bundled llamafile 0.10.5 web UI sends on every request,
@@ -37,6 +38,8 @@ pub enum Verdict {
     /// Runs only after changing settings (see `suggested`).
     NeedsChanges,
     WontRun,
+    /// A helper file, not something to chat with.
+    NotAModel,
     Unknown,
 }
 
@@ -47,7 +50,8 @@ impl Verdict {
             Verdict::Good => "RUNS WELL",
             Verdict::Usable => "RUNS, MODERATE SPEED",
             Verdict::Slow => "RUNS, BUT SLOWLY",
-            Verdict::NeedsChanges => "RUNS ONLY WITH CHANGED SETTINGS",
+            Verdict::NeedsChanges => "WILL FAIL AS SET - ONE-CLICK FIX",
+            Verdict::NotAModel => "HELPER FILE - NOT A CHAT MODEL",
             Verdict::WontRun => "WILL NOT RUN",
             Verdict::Unknown => "CANNOT TELL",
         }
@@ -88,9 +92,23 @@ pub struct Speed {
     pub later_reply_secs: Range,
 }
 
+/// One setting that must change, and why.
+#[derive(Debug, Clone)]
+pub struct Change {
+    pub setting: &'static str,
+    pub from: String,
+    pub to: String,
+    pub why: &'static str,
+}
+
 #[derive(Debug, Clone)]
 pub struct Report {
     pub verdict: Verdict,
+    /// One or two plain sentences: will it run, and what decides that.
+    pub headline: String,
+    pub changes: Vec<Change>,
+    /// GPU layers to use when the request said "as many as fit" (999).
+    pub auto_gpu_layers: Option<u32>,
     pub checks: Vec<Check>,
     pub memory: Memory,
     pub gpu_layers: u32,
@@ -98,6 +116,17 @@ pub struct Report {
     pub speed: Option<Speed>,
     /// Settings that are expected to work, when they differ from the request.
     pub suggested: Option<Settings>,
+}
+
+impl Report {
+    /// The settings to start with: the request, adjusted where needed.
+    pub fn ready_settings(&self, requested: &Settings) -> Settings {
+        let mut s = self.suggested.clone().unwrap_or_else(|| requested.clone());
+        if let (None, Some(n)) = (&self.suggested, self.auto_gpu_layers) {
+            s.gpu_layers = n;
+        }
+        s
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -405,6 +434,72 @@ fn suggest(model: &Model, g: &GgufInfo, hw: &Hardware, s: &Settings) -> Option<S
     None
 }
 
+/// Rough largest model file that fits: (entirely on the GPU, at all).
+pub fn capacity(hw: &Hardware) -> (u64, u64) {
+    let reserve = if hw.os == "windows" { 2 * GIB } else { 3 * GIB / 2 };
+    let ram = hw.ram_total.saturating_sub(reserve.min(hw.ram_total / 4));
+    let gpu = hw.best_gpu();
+    let vram = gpu.map_or(0, |g| g.vram_total.saturating_sub(g.vram_used.max(300 * MIB)));
+    // Leave room for working buffers and a modest context.
+    let spare = GIB;
+    let total = if gpu.is_some_and(|g| g.unified) {
+        ram
+    } else {
+        ram + vram
+    };
+    (vram.saturating_sub(spare), total.saturating_sub(spare))
+}
+
+/// Which chat file to suggest: the largest (best quality) that runs well,
+/// else the largest that is usable, else the smallest that can run at all.
+pub fn recommend(files: &[(u64, Verdict)]) -> Option<usize> {
+    let largest = |wanted: &[Verdict]| {
+        files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| wanted.contains(&f.1))
+            .max_by_key(|(_, f)| f.0)
+            .map(|(i, _)| i)
+    };
+    largest(&[Verdict::Excellent, Verdict::Good])
+        .or_else(|| largest(&[Verdict::Usable]))
+        .or_else(|| {
+            files
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| matches!(f.1, Verdict::Slow | Verdict::NeedsChanges))
+                .min_by_key(|(_, f)| f.0)
+                .map(|(i, _)| i)
+        })
+}
+
+fn changes(from: &Settings, to: &Settings, layers: u32) -> Vec<Change> {
+    let mut out = vec![];
+    let mut push = |setting, a: String, b: String, why| {
+        if a != b {
+            out.push(Change {
+                setting,
+                from: a,
+                to: b,
+                why,
+            });
+        }
+    };
+    push("Context", from.ctx.to_string(), to.ctx.to_string(), "a smaller window needs less memory");
+    push(
+        "GPU layers",
+        from.gpu_layers.min(layers).to_string(),
+        to.gpu_layers.min(layers).to_string(),
+        "only this many fit in GPU memory; the rest run on the CPU",
+    );
+    push("KV cache K", from.cache_k.clone(), to.cache_k.clone(), "stores the conversation more compactly");
+    push("KV cache V", from.cache_v.clone(), to.cache_v.clone(), "stores the conversation more compactly");
+    push("Flash Attention", from.flash_attn.clone(), to.flash_attn.clone(), "needed for a compact cache");
+    push("Max reply", from.predict.to_string(), to.predict.to_string(), "cannot exceed the context");
+    push("CPU threads", from.threads.to_string(), to.threads.to_string(), "match the physical cores");
+    out
+}
+
 pub fn analyze(model: &Model, hw: &Hardware, s: &Settings, load: &Workload) -> Report {
     let mut checks: Vec<Check> = vec![];
     let mut add = |level, title: &str, detail: String| {
@@ -417,6 +512,9 @@ pub fn analyze(model: &Model, hw: &Hardware, s: &Settings, load: &Workload) -> R
     let name = model.file_name.to_lowercase();
     let mut report = Report {
         verdict: Verdict::Unknown,
+        headline: String::new(),
+        changes: vec![],
+        auto_gpu_layers: None,
         checks: vec![],
         memory: Memory {
             weights: model.size,
@@ -435,16 +533,18 @@ pub fn analyze(model: &Model, hw: &Hardware, s: &Settings, load: &Workload) -> R
             "Not a GGUF file. llamafile and llama.cpp load GGUF only; look for a GGUF conversion of this model.".into(),
         );
         report.verdict = Verdict::WontRun;
+        report.headline = "This file is not in the GGUF format the runtime loads. Find a GGUF version of the model.".into();
         report.checks = checks;
         return report;
     }
-    if name.contains("mmproj") {
-        add(
-            Level::Fail,
-            "Add-on file",
-            "This is a vision/audio projector. It only works next to its main model (pass it with --mmproj).".into(),
+    let role = role_of(model.file_name, model.gguf);
+    if role != Role::Model {
+        report.verdict = Verdict::NotAModel;
+        report.headline = format!(
+            "This is a {} file. {} Pick a chat model file instead.",
+            role.label(),
+            role.explain()
         );
-        report.verdict = Verdict::WontRun;
         report.checks = checks;
         return report;
     }
@@ -454,6 +554,8 @@ pub fn analyze(model: &Model, hw: &Hardware, s: &Settings, load: &Workload) -> R
             "Model details",
             "The GGUF header could not be read, so memory and speed cannot be estimated.".into(),
         );
+        report.headline =
+            "The file's details could not be read, so this app cannot promise whether it will run.".into();
         report.checks = checks;
         return report;
     };
@@ -626,42 +728,98 @@ pub fn analyze(model: &Model, hw: &Hardware, s: &Settings, load: &Workload) -> R
     report.total_layers = f.layers_total;
 
     // Decide whether the request works as written, or what would.
-    let works = f.fits && !f.overflow;
+    let mut works = f.fits && !f.overflow;
+    // 999 means "as many layers as fit", so trimming it is not a change the
+    // user needs to make. Above 32K, a smaller context is worth offering first.
+    if f.fits && f.overflow && s.gpu_layers >= 999 && ctx <= 32_768 {
+        report.auto_gpu_layers = Some(f.layers_gpu);
+        works = true;
+    }
     if !works {
         report.suggested = suggest(model, g, hw, s).filter(|t| t != s);
     }
     if unrunnable {
         report.verdict = Verdict::WontRun;
+        report.headline = checks
+            .iter()
+            .find(|c| c.level == Level::Fail)
+            .map(|c| c.detail.clone())
+            .unwrap_or_default();
         report.suggested = None;
         report.checks = checks;
         return report;
     }
     let (run_settings, run_fit) = match &report.suggested {
         Some(t) => (t.clone(), fit(model, g, hw, t)),
-        None => (s.clone(), f),
+        None => (report.ready_settings(s), fit(model, g, hw, &report.ready_settings(s))),
     };
+    let gpu_free = f.mem.vram_usable;
+    let everything = f.mem.weights + f.mem.kv_cache + f.mem.buffers;
     if !works && report.suggested.is_none() {
-        add(
-            Level::Fail,
-            "Verdict",
-            "Even a 2K context does not fit. Pick a smaller model or a smaller quantization.".into(),
+        let mut small = s.clone();
+        small.ctx = 2048;
+        let m = fit(model, g, hw, &small).mem;
+        let need = m.weights + m.kv_cache + m.buffers;
+        let unified = hw.best_gpu().is_some_and(|g| g.unified);
+        let have = m.ram_usable + if unified { 0 } else { m.vram_usable };
+        report.headline = format!(
+            "Too big for this computer. Even with the smallest context it needs about {}, and only about {} can be used (GPU {} + RAM {}). Look for a file under about {}.",
+            human_bytes(need),
+            human_bytes(have),
+            human_bytes(m.vram_usable),
+            human_bytes(m.ram_usable),
+            human_bytes(capacity(hw).1),
         );
+        add(Level::Fail, "Verdict", report.headline.clone());
         report.verdict = Verdict::WontRun;
         report.checks = checks;
         return report;
     }
-    if let Some(t) = &report.suggested {
-        add(
-            Level::Warn,
-            "Suggested settings",
+    report.headline = if let Some(t) = &report.suggested {
+        report.changes = changes(s, t, f.layers_total);
+        let why = if f.overflow {
             format!(
-                "Use context {}, KV {}/{}, GPU layers {}, {} threads.",
-                t.ctx,
-                t.cache_k,
-                t.cache_v,
-                t.gpu_layers.min(run_fit.layers_total),
-                t.threads
-            ),
+                "a {ctx}-token context with every layer on the GPU needs about {}, but {} of GPU memory is free",
+                human_bytes(everything),
+                human_bytes(gpu_free)
+            )
+        } else {
+            format!(
+                "it needs {} of RAM and only about {} can be used",
+                human_bytes(f.mem.ram_needed),
+                human_bytes(f.mem.ram_usable)
+            )
+        };
+        format!(
+            "With your current settings it would fail: {why}. With the {} change(s) below it runs.",
+            report.changes.len()
+        )
+    } else if run_fit.layers_gpu == run_fit.layers_total {
+        format!(
+            "Runs as set. The whole model fits in GPU memory ({} of {} free), its fastest mode.",
+            human_bytes(run_fit.mem.vram_needed),
+            human_bytes(run_fit.mem.vram_usable)
+        )
+    } else if run_fit.layers_gpu > 0 {
+        format!(
+            "Runs. {} of {} layers go on the GPU and the rest on the CPU, which limits the speed.",
+            run_fit.layers_gpu, run_fit.layers_total
+        )
+    } else {
+        format!(
+            "Runs on the CPU, using about {} of RAM. Expect modest speed.",
+            human_bytes(run_fit.mem.ram_needed)
+        )
+    };
+    if !run_fit.fits_right_now {
+        report.headline += &format!(
+            " Close other programs first: only {} of RAM is free now.",
+            human_bytes(hw.ram_available)
+        );
+    }
+    if !KNOWN_ARCHS.contains(&arch) {
+        report.headline += &format!(
+            " Not certain: the '{arch}' design is newer than this app knows, so an older runtime may refuse it."
         );
     }
     let sp = speed(model, g, hw, &run_settings, &run_fit, load);
@@ -701,7 +859,7 @@ pub fn analyze(model: &Model, hw: &Hardware, s: &Settings, load: &Workload) -> R
 }
 
 fn quality_note(file: &str) -> String {
-    let u = file.to_uppercase();
+    let u = file.rsplit('/').next().unwrap_or(file).to_uppercase();
     let note = if u.contains("F16") || u.contains("F32") {
         "Full precision: best quality, largest size."
     } else if u.contains("Q8") {

@@ -3,6 +3,7 @@
 
 use crate::gguf::{self, GgufInfo};
 use crate::library::split_part;
+use crate::roles::{role_of_name, Role};
 use crate::util::{clean, safe_join};
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
@@ -37,8 +38,8 @@ pub struct Variant {
     pub files: Vec<RepoFile>,
     pub size: u64,
     pub parts_missing: bool,
-    /// Vision/audio projector: an add-on, not a model by itself.
-    pub projector: bool,
+    /// Chat model, or a helper that only works next to one.
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -134,7 +135,7 @@ pub fn group_variants(files: &[RepoFile]) -> Vec<Variant> {
                 expected.push(total);
                 out.push(Variant {
                     quant: quant_of(&f.name),
-                    projector: f.name.to_lowercase().contains("mmproj"),
+                    role: role_of_name(&f.name),
                     size: f.size,
                     files: vec![f.clone()],
                     parts_missing: false,
@@ -147,7 +148,7 @@ pub fn group_variants(files: &[RepoFile]) -> Vec<Variant> {
         v.files.sort_by(|a, b| a.name.cmp(&b.name));
         v.parts_missing = v.files.len() != total as usize;
     }
-    out.sort_by_key(|v| (v.projector, v.size));
+    out.sort_by_key(|v| (v.role, v.size));
     out
 }
 

@@ -13,6 +13,8 @@ use std::io::Read;
 pub struct GgufInfo {
     pub architecture: String,
     pub name: Option<String>,
+    /// `general.type`: model, adapter, mmproj...
+    pub general_type: Option<String>,
     pub size_label: Option<String>,
     pub block_count: u32,
     pub context_length: u64,
@@ -214,6 +216,7 @@ fn build(map: &HashMap<String, Value>, has_chat_template: bool) -> Result<GgufIn
     let hybrid = head_count_kv.contains(&0) || map.keys().any(|k| k.contains(".ssm.") || k.contains(".rwkv."));
     Ok(GgufInfo {
         name: s("general.name"),
+        general_type: s("general.type"),
         size_label: s("general.size_label"),
         block_count,
         context_length: int("context_length").unwrap_or(0),
