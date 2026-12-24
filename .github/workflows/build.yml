@@ -1,0 +1,22 @@
+name: build
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace
+      - run: cargo build --release --workspace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aipendrive-${{ matrix.os }}
+          path: |
+            target/release/aipendrive
+            target/release/aipendrive.exe
+            target/release/aipendrive-gui
+            target/release/aipendrive-gui.exe

@@ -1,245 +1,94 @@
 # AI Pendrive
 
-A portable Windows local-LLM package built around [llamafile](https://github.com/mozilla-ai/llamafile). Double-click the launcher for your hardware tier (`start_4gb_gpu.bat`, `start_6gb_gpu.bat`, `start_8gb_gpu.bat`, or `start_no_gpu.bat`) to start a local server and browser UI; run `status.bat` in another window for a live terminal dashboard.
-
-The current implementation is deliberately simple: four tier-specific launchers, paths relative to the project/USB root, and one manually selected hardware profile. It does **not** auto-detect hardware, scan model folders, show a model picker, download anything automatically, or prompt for context size at runtime.
+A portable local-LLM app written entirely in Rust. Browse the Hugging Face catalogue, see whether a model will run on **your** machine (and why), download it, run it through [llamafile](https://github.com/mozilla-ai/llamafile) or `llama-server`, and chat with it. Everything lives in one folder, so it still works from a USB pendrive or external SSD.
 
 **AI Pendrive by Cyberbatman**
 
+Rust does the app: detection, catalogue, analysis, downloads, launching, dashboard and UI. The model itself is run by llamafile / llama.cpp, exactly as before; this project does not contain its own inference engine.
+
 ## Quick start
 
-### Required layout
+Install Rust from <https://rustup.rs>, then in this folder:
 
-Keep this layout. Each launcher builds every path from its own location, so the package works from `D:`, `E:`, a USB pendrive, or an external SSD without hardcoded drive letters.
-
-```text
-ai-pendrive/
-├── start_4gb_gpu.bat
-├── start_6gb_gpu.bat
-├── start_8gb_gpu.bat
-├── start_no_gpu.bat
-├── status.bat
-├── server/
-│   ├── llamafile-0.10.5.exe
-│   └── instructions.txt
-└── models/
-    ├── 4GB/
-    │   ├── Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q8_0.gguf
-    │   └── instructions.txt
-    ├── 6GB/
-    │   ├── Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf
-    │   └── instructions.txt
-    ├── 8GB/
-    │   ├── Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf
-    │   └── instructions.txt
-    └── no_gpu/
-        ├── Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf
-        └── instructions.txt
+```sh
+cargo build --release
 ```
 
-Model weights and the llamafile executable are intentionally excluded from Git.
+This produces `target/release/aipendrive-gui` (desktop app) and `target/release/aipendrive` (command line), with `.exe` on Windows. Copy both into the project folder (beside `models/` and `server/`). On Linux you also need the usual desktop libraries (OpenGL and X11 or Wayland).
 
-### Install the runtime
+Get the runtime once: `aipendrive runtime` (or the Setup tab), or follow `server/instructions.txt`.
 
-Download llamafile 0.10.5 from the GitHub releases page:
+### Desktop app
 
-https://github.com/mozilla-ai/llamafile/releases/tag/0.10.5
-
-On the releases page, the download link looks like `llamafile-0.10.5`. Save it with a `.exe` extension at:
-
-```text
-server\llamafile-0.10.5.exe
-```
-
-For step-by-step download guidance, see `server\instructions.txt`.
-
-Each launcher expects that exact location. If you use a different build or filename, edit this variable near the top of the selected launcher:
-
-```bat
-set "LLAMA_RELATIVE_PATH=server\llamafile-0.10.5.exe"
-```
-
-### Download models
-
-Place the designated Qwen3.5 GGUF files at the exact paths shown below:
-
-```text
-models\4GB\Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q8_0.gguf
-models\6GB\Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf
-models\8GB\Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf
-models\no_gpu\Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf
-```
-
-See the tier-specific files for the current manual download workflow:
-
-```text
-models\4GB\instructions.txt
-models\6GB\instructions.txt
-models\8GB\instructions.txt
-models\no_gpu\instructions.txt
-```
-
-The launchers do not download models automatically. Run the appropriate Hugging Face CLI command from the ai-pendrive directory:
-
-```bat
-hf download hf://HauhauCS/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q8_0.gguf --local-dir "models\4GB"
-```
-
-```bat
-hf download hf://HauhauCS/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf --local-dir "models\6GB"
-```
-
-```bat
-hf download hf://HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf --local-dir "models\8GB"
-```
-
-```bat
-hf download hf://HauhauCS/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf --local-dir "models\no_gpu"
-```
-
-If the model repository is gated, install and authenticate the Hugging Face CLI first:
-
-```bat
-pip install -U "huggingface_hub[cli]"
-hf auth login
-```
-
-### Choose profile
-
-Each launcher defaults to the tier in its filename:
-
-| Launcher | `TIER` | Model path | GPU-layer target | Intended hardware |
-|---|---:|---|---:|---|
-| `start_4gb_gpu.bat` | `4` | `models\4GB\Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q8_0.gguf` | `999` | Approximately 4 GB VRAM |
-| `start_6gb_gpu.bat` | `6` | `models\6GB\Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf` | `999` | Approximately 6 GB VRAM |
-| `start_8gb_gpu.bat` | `8` | `models\8GB\Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf` | `999` | Approximately 8 GB or more VRAM |
-| `start_no_gpu.bat` | *none* | `models\no_gpu\Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf` | `0` | No usable GPU, CPU only |
-
-There is no hardware detection or menu. `TIER` is a fixed distribution/profile choice for the three GPU launchers. `start_no_gpu.bat` has no `TIER` and always runs CPU-only. The GPU launchers contain all three model paths, but use the path selected by `TIER`; edit `TIER` only when intentionally changing the profile.
-
-`-ngl 999` means "try to offload all possible layers to the GPU." It is a request, not a guarantee. The actual GPU/CPU layer split appears once in the selected launcher's startup log. The no-GPU launcher uses `-ngl 0`, so no layers are offloaded and the whole model stays in system RAM.
-
-### Launch and monitor
-
-Double-click the launcher for your hardware tier:
-
-```text
-start_4gb_gpu.bat
-```
-
-```text
-start_6gb_gpu.bat
-```
-
-```text
-start_8gb_gpu.bat
-```
-
-```text
-start_no_gpu.bat
-```
-
-The server remains in the visible CMD window. Once the model has loaded and the local health endpoint responds, the default browser opens automatically at:
-
-```text
-http://127.0.0.1:8080/
-```
-
-Keep the launcher window open while using the model. Press `Ctrl+C` in that window to stop it.
-
-On the CPU-only profile the model loads into system RAM, so the first prompt can take 10-30 minutes while the context is ingested. Later prompts in the same session are much faster because the context is already cached.
-
-To monitor the running server, double-click:
-
-```text
-status.bat
-```
-
-`status.bat` follows this cycle:
-
-```text
-collect complete data → render one dashboard frame → wait 5 seconds → repeat
-```
-
-It does not blank the terminal before the five-second wait. Normal refreshes use ANSI cursor-home plus erase-to-end-of-display to avoid stale text and excessive flicker.
-
-Press `Ctrl+C` in the dashboard window to close it.
-
-## What it does
-
-- Runs an external GGUF through `server\llamafile-0.10.5.exe`.
-- Starts a local llama.cpp/llamafile server and bundled browser UI at `127.0.0.1:8080`.
-- Binds only to localhost by default, so devices on the same LAN cannot directly connect.
-- Uses a manually configured 4 GB, 6 GB, 8 GB, or CPU-only hardware profile.
-- Uses an explicit configurable context window, defaulting to 256K tokens.
-- Uses a configurable max-generation window (PREDICT), defaulting to 32K tokens.
-- Uses a single server slot so one request can use the full configured context.
-- Enables Flash Attention and Q4 KV-cache quantization by default.
-- Enables `--metrics` so `status.bat` can read supported Prometheus metrics.
-- Enables built-in agent tools (`--tools all`) by default so the model can read, write, and edit files, search content, run shell commands, and get the datetime through the web UI.
-- Optionally passes `--no-mmap` for removable-drive compatibility testing.
-- Opens the browser only after the server becomes reachable.
-
-## CPU-only profile
-
-`start_no_gpu.bat` runs the same llamafile server and the same bundled web UI as the GPU launchers, with different defaults sized for a 4-core CPU with 8 GB system RAM and no usable GPU backend:
-
-- No GPU offload, so the model stays in system RAM.
-- A smaller context window and a shorter max-generation window, because the KV cache is limited by system RAM rather than VRAM.
-- The Q4 variant of the 2B model rather than the Q8 variant used by the 4 GB GPU profile. Q8 is larger and slower to compute on CPU.
-
-The same model, host, and port apply, so the UI is at `http://127.0.0.1:8080/`.
-
-## Files
-
-| File | Purpose |
+| Tab | What it does |
 |---|---|
-| `start_4gb_gpu.bat` | 4 GB launcher. Uses `TIER=4` by default, starts llamafile, and opens the browser when the server is ready. |
-| `start_6gb_gpu.bat` | 6 GB launcher. Uses `TIER=6` by default, starts llamafile, and opens the browser when the server is ready. |
-| `start_8gb_gpu.bat` | 8 GB launcher. Uses `TIER=8` by default, starts llamafile, and opens the browser when the server is ready. |
-| `start_no_gpu.bat` | CPU-only launcher. No GPU offload and no `TIER` selector. Tuned for a 4-core CPU with 8 GB system RAM. |
-| `status.bat` | Live terminal dashboard. Polls local server endpoints, Windows CPU/RAM, and NVIDIA GPU data every five seconds. |
-| `server\llamafile-0.10.5.exe` | Llamafile runtime. Download separately; it is not included in Git. |
-| `server\instructions.txt` | Manual llamafile download instructions for the runtime. |
-| `models\4GB\Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q8_0.gguf` | Designated Qwen3.5 2B Q8 model for the 4 GB profile. |
-| `models\6GB\Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf` | Designated Qwen3.5 4B Q4 model for the 6 GB profile. |
-| `models\8GB\Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf` | Designated Qwen3.5 9B Q4 model for the 8 GB profile. |
-| `models\4GB\instructions.txt` | Manual model download instructions for the 4 GB profile. |
-| `models\6GB\instructions.txt` | Manual model download instructions for the 6 GB profile. |
-| `models\8GB\instructions.txt` | Manual model download instructions for the 8 GB profile. |
-| `models\no_gpu\instructions.txt` | Manual model download instructions for the CPU-only profile. |
-| `models\no_gpu\Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf` | HauhauCS uncensored Qwen3.5 2B Q4 model for the no-GPU profile. |
+| My system | CPU, RAM, GPU, VRAM, disk; "what if I had different hardware?" |
+| Model catalogue | Search Hugging Face, open a model, see a verdict per quantization, download |
+| My models | Models on the drive with their verdicts (drag a `.gguf` onto the window) |
+| Run & play | Settings, profiles, start/stop, server log, chat playground, web UI |
+| Dashboard | The old `status.bat`, live |
+| Setup | Folders, runtime, optional Hugging Face token |
 
-## Configuration
+### Command line
 
-All settings below are near the top of each launcher under the `CONFIGURATION` heading. The four launchers share the same configuration structure. The three GPU launchers differ by their default `TIER` value; `start_no_gpu.bat` has no `TIER` and uses a single model path.
+```sh
+aipendrive hw                                   # what this computer has
+aipendrive search qwen                          # search the catalogue (--all, --pages N)
+aipendrive inspect <owner/model>                # every quantization, with a verdict
+aipendrive check <owner/model> Q4_K_M           # the full why / why not
+aipendrive check <owner/model> Q4_K_M --vram 12 --ram 32   # another machine
+aipendrive download <owner/model> Q4_K_M
+aipendrive run models/<folder>/<file>.gguf      # start server, open browser
+aipendrive status                               # terminal dashboard
+aipendrive bench models/<folder>/<file>.gguf    # measure speed, calibrate estimates
+```
 
-| Variable | GPU default | CPU-only default | Description |
-|---|---:|---:|---|
-| `TIER` | `4` / `6` / `8` | *none* | Fixed profile for the GPU launchers; each defaults to the tier in its filename. |
-| `LLAMA_RELATIVE_PATH` | `server\llamafile-0.10.5.exe` | `server\llamafile-0.10.5.exe` | Llamafile executable path relative to the selected launcher. |
-| `MODEL_4GB` | `models\4GB\Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q8_0.gguf` | — | Model path selected when `TIER=4`. |
-| `MODEL_6GB` | `models\6GB\Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf` | — | Model path selected when `TIER=6`. |
-| `MODEL_8GB` | `models\8GB\Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf` | — | Model path selected when `TIER=8`. |
-| `MODEL_NOGPU` | — | `models\no_gpu\Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf` | Model path used by the CPU-only launcher. |
-| `HOST` | `127.0.0.1` | `127.0.0.1` | Local-only bind address. |
-| `PORT` | `8080` | `8080` | Server and bundled web UI port. |
-| `CTX` | `262144` | `32768` | Maximum context window, in tokens. |
-| `PARALLEL` | `1` | `1` | Server slots. Keep `1` when one conversation needs the entire configured context. |
-| `PREDICT` | `32768` | `2048` | Maximum tokens the model may generate in one response or tool call. Must not exceed `CTX`. |
-| `THREADS_*` | `8 / 8 / 8` | `4` | CPU thread count. Use the physical core count. |
-| `GPU_LAYERS_*` | `999 / 999 / 999` | `0` | Maximum model layers requested on GPU. `0` keeps the model in system RAM. |
-| `BATCH_*` | `128` | `64` | Prompt-processing batch size. |
-| `UBATCH_*` | `128` | `64` | Prompt micro-batch size. |
-| `CACHE_K_*` | `q4_0` | `q4_0` | KV-cache K precision. |
-| `CACHE_V_*` | `q4_0` | `q4_0` | KV-cache V precision. Flash Attention remains enabled for this configuration. |
-| `USE_NO_MMAP` | `1` | `1` | Controls whether `--no-mmap` is passed. |
-| `FLASH_ATTN` | `on` | `on` | Flash Attention mode: `on`, `off`, or `auto` where supported. |
-| `JINJA` | `--jinja` | `--jinja` | Uses the chat template provided by GGUF metadata. |
-| `ENABLE_METRICS` | `1` | `1` | Passes `--metrics`, enabling the local `/metrics` endpoint used by `status.bat`. |
-| `ENABLE_TOOLS` | `1` | `1` | Passes `--tools`, enabling llamafile's built-in agent tools. |
-| `TOOLS` | `all` | `all` | Comma-separated tool list, or `all` to enable every available built-in tool. Ignored when `ENABLE_TOOLS=0`. |
-| `BROWSER_TIMEOUT_MINUTES` | `30` | `30` | Maximum wait for a healthy server before the browser watcher stops. |
+## The original four setups
+
+The four `start_*.bat` launchers are now built-in profiles. A test (`crates/core/tests/parity.rs`) checks that each produces the same runtime flags, in the same order, as its batch file.
+
+| Old launcher | New command | Model | ctx / predict / layers / threads |
+|---|---|---|---|
+| `start_4gb_gpu.bat` | `aipendrive run --profile 4gb` | Qwen3.5 2B Q8_0 | 262144 / 32768 / 999 / 8 |
+| `start_6gb_gpu.bat` | `aipendrive run --profile 6gb` | Qwen3.5 4B Q4_K_M | 262144 / 32768 / 999 / 8 |
+| `start_8gb_gpu.bat` | `aipendrive run --profile 8gb` | Qwen3.5 9B Q4_K_M | 262144 / 32768 / 999 / 8 |
+| `start_no_gpu.bat` | `aipendrive run --profile no_gpu` | Qwen3.5 2B Q4_K_M | 32768 / 2048 / 0 / 4 |
+| `status.bat` | `aipendrive status` | | |
+
+`aipendrive profiles` prints the download command for each. The model folders and their `instructions.txt` are unchanged.
+
+For models you pick yourself the defaults are: ctx 32768, predict 4096, all layers that fit, your physical core count, q8_0 KV cache, `--no-mmap`, **agent tools off**.
+
+### Your own profiles
+
+`aipendrive setup` writes `aipendrive.toml`. Edit it, or add a section:
+
+```toml
+[profiles.coding]
+description = "My coding setup"
+model = "models/mymodel/model.gguf"
+
+[profiles.coding.settings]
+ctx = 65536
+tools = "read_file,grep_search"
+```
+
+Settings you leave out take the defaults above. `runtime = "..."` at the top selects another runtime, `models_dir` another model folder.
+
+## How the estimates work
+
+- **Memory:** weights (file size) + KV cache (from the layer and head counts in the model's GGUF header, which is read without downloading the model) + working buffers, compared with free VRAM and RAM.
+- **Speed:** memory bandwidth divided by the bytes read per token. RAM bandwidth is measured; GPU bandwidth comes from a table of common cards.
+- **Time:** prompt tokens / prompt speed + reply tokens / writing speed. With agent tools on, the first message includes the 19,400-token web UI prompt.
+- They are **ranges, not promises**. `aipendrive bench <model>` (server running, same settings) records the real speed on this machine and uses it from then on.
+- Architecture support is judged against a list of known llama.cpp architectures; unknown ones are flagged, not blocked.
+
+## Other settings
+
+- `HF_TOKEN`: for gated or private models. `HF_ENDPOINT`: a mirror. `HTTPS_PROXY` is honoured.
+- `AIPENDRIVE_ROOT`: use a different project folder.
+- Downloads resume and are checked against the Hub's SHA-256. The llamafile download is fetched over HTTPS from its official GitHub release but has no checksum check.
+
 
 ## Context settings
 
@@ -262,22 +111,22 @@ The KV cache grows with context length. Llamafile allocates the configured conte
 
 Do not set:
 
-```bat
-set "CTX=0"
+```text
+--ctx 0
 ```
 
 In llama.cpp-family runtimes, `0` commonly asks the runtime to use context metadata from the model. That might be 256K or higher and can cause an immediate allocation failure. Use an explicit value such as:
 
-```bat
-set "CTX=262144"
+```text
+--ctx 262144
 ```
 
 If your 256K requirement causes out-of-memory errors, try these in order:
 
 1. Lower the affected `CTX` value (e.g., to `196608`, then `131072`).
-2. Reduce the affected `BATCH_*` and `UBATCH_*` values from `128` to `64`.
+2. Reduce the affected `batch` and `ubatch` values from `128` to `64`.
 3. Choose a smaller GGUF/model for that profile.
-4. Reduce `GPU_LAYERS_*` only if CPU offload is acceptable.
+4. Reduce GPU layers only if CPU offload is acceptable.
 
 The KV-cache type defaults to `q4_0` for all profiles to fit 256K on 4–8 GB VRAM. If you lower `CTX` to 64K or below and have spare VRAM, you can try `q8_0` for better quality on the 8 GB profile.
 
@@ -300,13 +149,13 @@ If `PREDICT` is too low, large `write_file` calls get cut off mid-string and the
 
 ## Runtime flags
 
-For the default 8 GB profile, the launcher produces the equivalent of this command shape:
+For the `8gb` profile the app produces the equivalent of this command shape:
 
 ```bat
 llamafile-0.10.5.exe --server -m "MODEL.gguf" --host 127.0.0.1 --port 8080 --jinja -c 262144 -n 32768 -np 1 -ngl 999 -t 8 --flash-attn on --cache-type-k q4_0 --cache-type-v q4_0 --batch-size 128 --ubatch-size 128 --metrics --no-mmap --tools all
 ```
 
-Exact values depend on `TIER` and the variables in the selected launcher.
+Exact values depend on `TIER` and the profile or the options you pass.
 
 | Flag | Purpose |
 |---|---|
@@ -326,36 +175,15 @@ Exact values depend on `TIER` and the variables in the selected launcher.
 | `--batch-size N` | Prompt processing batch size. |
 | `--ubatch-size N` | Prompt processing micro-batch size. |
 | `--metrics` | Enables the Prometheus-style `/metrics` endpoint for the dashboard. |
-| `--tools all` | Enables all built-in agent tools. Override the tool set with `TOOLS`. Ignored when `ENABLE_TOOLS=0`. |
+| `--tools all` | Enables all built-in agent tools. Choose a subset with `--tools a,b`. |
 | `--no-mmap` | Optional legacy llamafile flag that disables model memory-mapping. |
 
-### USB loading
 
-`llamafile-0.10.5.exe` rejects the newer llama.cpp option:
+## USB drives
 
-```bat
---load-mode none
-```
+`--no-mmap` is on by default, as before. It can help with removable media but uses more RAM; if a low-RAM machine runs out of memory with the model on an internal disk, try `--mmap`. Llamafile 0.10.5 rejects `--load-mode none`; do not add it.
 
-Do not use that flag with this runtime. The compatible optional form is:
-
-```bat
---no-mmap
-```
-
-`--no-mmap` can help compatibility with some removable media setups, but it is not guaranteed to load faster and can increase host-RAM pressure. Test both settings on the actual USB drive and target system:
-
-```bat
-set "USE_NO_MMAP=1"
-```
-
-or:
-
-```bat
-set "USE_NO_MMAP=0"
-```
-
-Do not pass both `--no-mmap` and `--load-mode none`.
+Build once per operating system (a Windows `.exe` does not run on macOS or Linux). To carry one drive between systems, give each build its own name, for example `aipendrive-gui-mac`.
 
 ## Built-in agent tools
 
@@ -373,43 +201,29 @@ The available tools are:
 | `exec_shell_command` | Run a shell command and return output. |
 | `get_datetime` | Return the current date and time. |
 
-Tools are enabled by default (`ENABLE_TOOLS=1`, `TOOLS=all`). To disable, set `ENABLE_TOOLS=0` or pass `--no-tools` in the launch command. When tools are enabled, llamafile automatically restricts CORS to localhost for security.
+Tools are **on** in the four original profiles (as before) and **off** for every other model. The app refuses to start with tools on and a non-local host.
 
-> **Security note:** `exec_shell_command` lets the model run arbitrary shell commands on your machine. Only enable tools when you trust the model and are running on a local, isolated machine. Do not expose port 8080 to the network when tools are enabled.
+> **Security note:** `exec_shell_command` lets the model run any shell command on your machine. Only enable tools for a model you trust, on a machine you can afford to have changed.
 
-To enable a subset instead of all tools, set `TOOLS` to a comma-separated list:
+The chat playground in the desktop app never sends tools.
 
-```bat
-set "ENABLE_TOOLS=1"
-set "TOOLS=read_file,write_file,edit_file,grep_search,get_datetime"
-```
+## CPU-only notes (from the original launcher)
 
-Every tool adds its full schema to the prompt on every request, roughly 250-300 tokens each. This matters most on the CPU-only profile, where the bundled web UI's own system prompt is already large enough to sit close to the context limit on its own. If context errors appear there, raise `CTX` first; shortening `TOOLS` is a secondary lever.
+- The bundled llamafile web UI was measured at about **19,400 prompt tokens per request**, so `CTX` below 32768 failed with "exceeds the available context size". On CPU the first reply can take 10-30 minutes; later ones are much faster because the context is cached.
+- Cutting the tool list from 7 to 4 saved only 388 tokens: it does not fix a context error.
+- Set threads to the physical core count.
+- A quantized V cache (`q4_0`/`q8_0`) needs Flash Attention. To turn it off, switch both caches to `f16` as well.
+- KV cache for a Llama-3 class model (28 layers, 8 KV heads, 128 head dim):
 
-## Status dashboard
-
-`status.bat` reads local data every five seconds and displays:
-
-- Server health from `/health`.
-- Model/context properties from `/props` when exposed by the runtime.
-- Prompt and generation token throughput from `/metrics` when available.
-- Request counters from `/metrics` when available.
-- Windows CPU percentage and system-RAM use.
-- NVIDIA GPU model, utilization, VRAM use, temperature, and power via `nvidia-smi`.
-- KV-cache metrics only when the particular llamafile build exports matching metrics.
-
-The dashboard cannot reliably obtain the exact **actual GPU-layer split** after startup. That information is normally printed only during model initialization in the selected launcher’s console, for example:
-
-```text
-offloading N repeating layers to GPU
-offloaded N/N layers to GPU
-```
-
-The dashboard’s live NVIDIA VRAM figure remains useful because it reflects actual GPU memory consumption at polling time.
+| CTX | f16 | q4_0 |
+|---:|---:|---:|
+| 8192 | 0.88 GB | 0.25 GB |
+| 16384 | 1.75 GB | 0.49 GB |
+| 32768 | 3.50 GB | 0.98 GB |
 
 ## Local API
 
-With a launcher running, the service is available at:
+With the server running, the service is available at:
 
 ```text
 http://127.0.0.1:8080
@@ -433,28 +247,31 @@ No API key is configured by default. Binding to `127.0.0.1` prevents direct LAN 
 
 | Problem | Fix |
 |---|---|
-| `error: invalid argument: --load-mode` | Remove `--load-mode`. Llamafile 0.10.5 does not accept it; use optional `--no-mmap` instead. |
-| Dashboard says metrics are unavailable | Confirm `ENABLE_METRICS=1`; ensure `--metrics` is inside the final continued llamafile command; stop and restart the server. |
-| `--metrics` is shown in the launcher but unavailable | Verify the previous command line ends with `^`; otherwise CMD ends the launch command before `--metrics`. |
-| Browser does not open | Wait for model load, then open `http://127.0.0.1:8080/` manually. Check that port 8080 is not already in use. |
-| Model not found | Confirm the exact filename and folder match `MODEL_4GB`, `MODEL_6GB`, `MODEL_8GB`, or `MODEL_NOGPU`. |
-| `TIER must be 4, 6, or 8` | Set `TIER` to exactly `4`, `6`, or `8`. |
-| CUDA/GPU out of memory | Lower `CTX` (e.g., 196608, then 131072); reduce `BATCH_*`/`UBATCH_*` from 128 to 64; choose a smaller model; or accept lower GPU layers/CPU offload. KV cache already defaults to `q4_0`. |
-| System out of memory on the CPU-only profile | Lower `CTX`, or shorten the `TOOLS` list. Every enabled tool adds to the prompt on every request. |
-| `request (N tokens) exceeds the available context size` | Raise `CTX`. The bundled web UI sends a large system prompt on every request, so a small `CTX` can overflow even for a one-word message. Trimming `TOOLS` alone will not fix this. |
-| `failed to fit params ... n_gpu_layers already set by user` | Expected if you explicitly pass `-ngl`, such as `999`. Auto-fit did not override your manual offload request. |
-| `munmap failed` warning | Usually harmless when subsequent lines say `model loaded` and `listening on ...`. |
-| Dashboard overlaps/looks garbled | Replace it with the current `status.bat`, which uses ANSI cursor-home plus erase-to-end-of-display. |
-| `NVIDIA GPU unavailable` in the dashboard | Install/update NVIDIA drivers and ensure `nvidia-smi` works in Command Prompt. Expected on CPU-only machines. |
+| "No runtime found" | `aipendrive runtime`, or put llamafile / llama-server in `server/`. |
+| Model will not load | Run `aipendrive check <file>`; see `server.log` (desktop app) or the console. Very new architectures need a newer runtime. |
+| Out of memory | Use the suggested settings: smaller `--ctx`, q4_0 cache, fewer `--gpu-layers`, or a smaller quantization. |
+| "exceeds the available context size" | Raise `--ctx`. |
+| Port in use | Stop the other server or pass `--port`. |
+| GPU not used on Windows | Check the startup log for "offloaded N layers"; update the GPU driver. |
+| Dashboard shows no GPU | Live GPU figures need `nvidia-smi` (NVIDIA only). |
 
-## Distribution notes
+## Project layout
 
-- This launcher/dashboard implementation targets Windows because it uses `.bat`, PowerShell, and `nvidia-smi`.
-- Llamafile itself supports more operating systems, but this project’s current convenience scripts are Windows-specific.
-- Do not hardcode a USB drive letter; retain paths relative to the project root.
-- Windows SmartScreen may warn about unsigned binaries downloaded from the internet. Code-signing is recommended for public distribution.
-- Run normally for a local server. Do not use administrator privileges unless a specific use case requires elevated file access.
-- Validate the exact model, quantization, context size, GPU driver, background VRAM load, and system RAM together before promising a profile works across every machine in a VRAM tier.
+```text
+crates/core   detection, Hugging Face, GGUF, analysis, launch, status (+ tests)
+crates/cli    aipendrive
+crates/gui    aipendrive-gui (egui)
+models/       your models (not in Git)
+server/       the runtime (not in Git)
+```
+
+`cargo test` runs the checks. `.github/workflows/build.yml` builds and tests on Windows, macOS and Linux.
+
+## Releases
+
+`.github/workflows/release.yml` publishes a release by itself. To make one, change `version` under `[workspace.package]` in `Cargo.toml`, commit and push to `main`. It tests and builds on all three systems, creates the tag `vX.Y.Z` and attaches one zip per system (Windows x64, macOS Apple Silicon, Linux x64) with checksums. Pushes that keep the same version release nothing. If a build fails, no tag is created; push the fix and it tries again.
+
+The binaries are not code-signed, so Windows SmartScreen and macOS Gatekeeper will warn on first launch.
 
 ## License
 

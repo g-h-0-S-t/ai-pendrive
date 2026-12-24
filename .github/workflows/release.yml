@@ -1,0 +1,94 @@
+# Publishes a release when main carries a version that has not been released.
+# To release: change `version` under [workspace.package] in Cargo.toml and push.
+# The tag (vX.Y.Z) is created automatically, only after every build succeeds.
+name: release
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      new: ${{ steps.v.outputs.new }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="aipendrive") | .version')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # Releases are only made from the default branch, also for manual runs.
+          if [ "$GITHUB_REF_NAME" != "${{ github.event.repository.default_branch }}" ]; then
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          elif gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "v$version is already released"
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.new == 'true'
+    strategy:
+      matrix:
+        include:
+          - { os: windows-latest, name: windows-x64, ext: .exe }
+          - { os: macos-latest, name: macos-arm64, ext: "" }
+          - { os: ubuntu-latest, name: linux-x64, ext: "" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace
+      - run: cargo build --release --workspace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          if-no-files-found: error
+          path: |
+            target/release/aipendrive${{ matrix.ext }}
+            target/release/aipendrive-gui${{ matrix.ext }}
+
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: bin
+      - name: Package each system with the folder layout
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir dist
+          for name in windows-x64 macos-arm64 linux-x64; do
+            dir="stage/$name/ai-pendrive"
+            mkdir -p "$dir"
+            cp -r models server readme.md LICENSE "$dir/"
+            cp "bin/$name/"* "$dir/"
+            chmod +x "$dir"/aipendrive*
+            (cd "stage/$name" && zip -qr "$GITHUB_WORKSPACE/dist/aipendrive-$VERSION-$name.zip" ai-pendrive)
+          done
+          (cd dist && sha256sum *.zip > SHA256SUMS.txt)
+      - name: Create the tag and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --title "AI Pendrive $VERSION" --generate-notes

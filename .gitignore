@@ -25,3 +25,8 @@ repeat
 
 *.cache
 .kilo
+
+# Rust build output and app files
+/target
+*.part
+aipendrive.toml
