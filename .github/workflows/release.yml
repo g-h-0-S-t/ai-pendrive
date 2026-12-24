@@ -1,0 +1,129 @@
+# Publishes a release when main carries a version that has not been released.
+# To release: change `version` under [workspace.package] in Cargo.toml and push.
+# The tag (vX.Y.Z) is created automatically when at least one system builds.
+# A system that failed can be added later with "Re-run failed jobs".
+name: release
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      new: ${{ steps.v.outputs.new }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="aipendrive") | .version')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # Releases are only made from the default branch, also for manual runs.
+          if [ "$GITHUB_REF_NAME" != "${{ github.event.repository.default_branch }}" ]; then
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          elif gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "v$version is already released"
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.new == 'true'
+    strategy:
+      # One failing system must not cancel the others.
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: windows-x64, ext: .exe }
+          - { os: macos-latest, name: macos-arm64, ext: "" }
+          - { os: ubuntu-latest, name: linux-x64, ext: "" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace
+      - run: cargo build --release --workspace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          if-no-files-found: error
+          path: |
+            target/release/aipendrive${{ matrix.ext }}
+            target/release/aipendrive-gui${{ matrix.ext }}
+
+  publish:
+    needs: [check, build]
+    # Also runs when some builds failed.
+    if: ${{ !cancelled() && needs.check.outputs.new == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: bin
+      - name: Package each system that built
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir dist
+          for name in windows-x64 macos-arm64 linux-x64; do
+            if [ ! -d "bin/$name" ]; then
+              echo "::warning::$name did not build, so it is not in this release"
+              continue
+            fi
+            dir="stage/$name/ai-pendrive"
+            mkdir -p "$dir"
+            cp -r models server readme.md LICENSE "$dir/"
+            cp "bin/$name/"* "$dir/"
+            chmod +x "$dir"/aipendrive*
+            (cd "stage/$name" && zip -qr "$GITHUB_WORKSPACE/dist/aipendrive-$VERSION-$name.zip" ai-pendrive)
+          done
+          if ! ls dist/*.zip >/dev/null 2>&1; then
+            echo "::error::No system built, so there is nothing to release"
+            exit 1
+          fi
+      - name: Create the release, or add the missing systems to it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            # A re-run: keep the published files and add only the new ones.
+            mkdir published
+            gh release download "$tag" --dir published --pattern '*.zip'
+            added=()
+            for f in dist/*.zip; do
+              if [ ! -e "published/$(basename "$f")" ]; then
+                cp "$f" published/
+                added+=("$f")
+              fi
+            done
+            if [ ${#added[@]} -eq 0 ]; then
+              echo "Nothing new to add to $tag"
+              exit 0
+            fi
+            (cd published && sha256sum *.zip > SHA256SUMS.txt)
+            gh release upload "$tag" "${added[@]}" published/SHA256SUMS.txt --clobber
+          else
+            (cd dist && sha256sum *.zip > SHA256SUMS.txt)
+            gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "AI Pendrive $VERSION" --generate-notes
+          fi
